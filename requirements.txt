@@ -1,5 +1,6 @@
-Plaintext
-streamlit
-tensorflow
-pillow
-numpy
+streamlit>=1.52,<2
+keras==3.13.2
+openvino==2026.5.1
+h5py==3.16.0
+numpy==2.3.5
+Pillow>=11.3,<14

@@ -1,94 +1,112 @@
-import streamlit as st
-import tensorflow as tf
-from PIL import Image
-import numpy as np
+"""INTE 31063 • MobileNetV2 image classification on Streamlit Community Cloud."""
 import json
+import logging
+import os
+import threading
+from pathlib import Path
 
-# 1. Page Configuration (වෙබ් පිටුවේ සැකසුම්)
-st.set_page_config(
-    page_title="AI Image Classifier", 
-    page_icon="🖼️",
-    layout="centered"
-)
+# Keras chooses the inference backend on first import.
+os.environ["KERAS_BACKEND"] = "openvino"
+import numpy as np
+import streamlit as st
+from PIL import Image, ImageOps, UnidentifiedImageError
 
-# App එකේ ප්‍රධාන මාතෘකාවන්
-st.title("🖼️ AI-Based Image Classification Application")
-st.write("Upload an image to predict its class using the trained MobileNetV2 model.")
-st.markdown("---")
+BASE = Path(__file__).resolve().parent
+LIMIT_MB = 10
+MAX_PIXELS = 24_000_000
+logger = logging.getLogger(__name__)
 
-# 2. Load Model and Class Names (Model එක සහ Class Names ආරක්ෂිතව Load කිරීම)
+st.set_page_config(page_title="Image classifier | INTE 31063", page_icon="🔍", layout="centered")
+
+
 @st.cache_resource
 def load_assets():
-    # Trained Keras model එක load කිරීම
-    model = tf.keras.models.load_model('model.keras')
-    
-    # Class names JSON file එක කියවීම
-    with open('class_names.json', 'r') as f:
-        class_names = json.load(f)
-        
-    return model, class_names
+    import keras
 
-# Files දෙක හරියට load වෙනවාදැයි බැලීම
-try:
-    model, class_names = load_assets()
-    st.sidebar.success("✅ Model & Class Names loaded successfully!")
-except Exception as e:
-    st.sidebar.error(f"❌ Error loading assets: {e}")
-    st.error("Please ensure 'model.keras' and 'class_names.json' are in the same directory.")
-    st.stop()
+    names = json.loads((BASE / "class_names.json").read_text(encoding="utf-8"))
+    model = keras.models.load_model(BASE / "model.keras", compile=False, safe_mode=True)
+    if model.input_shape[1:] != (224, 224, 3) or model.output_shape[-1] != len(names):
+        raise ValueError("Check the input dimensions and class_names.json against model.keras.")
+    return model, names, threading.Lock()
 
-# 3. File Uploader Component (User ට image එකක් දාන්න දෙන තැන)
-uploaded_file = st.file_uploader("Choose an image file...", type=["jpg", "jpeg", "png"])
 
-if uploaded_file is not None:
-    # Upload කරපු image එක open කරගෙන screen එකේ පෙන්වීම
-    image = Image.open(uploaded_file)
-    
-    # Layout එක ලස්සන කරන්න columns 2ක් භාවිතා කරමු
-    col1, col2 = st.columns(2)
-    
-    with col1:
-        st.subheader("📸 Uploaded Image")
-        st.image(image, caption='Your Input Image', use_container_width=True)
-        
-    with col2:
-        st.subheader("📊 Prediction Analysis")
-        with st.spinner("Classifying the image... Please wait..."):
-            
-            # 4. Image Preprocessing (MobileNetV2 වලට ගැලපෙන සේ රූපය සකස් කිරීම)
-            # MobileNetV2 බලාපොරොත්තු වන්නේ 224x224 ප්‍රමාණයේ රූප වේ
-            img_resized = image.resize((224, 224)) 
-            img_array = np.array(img_resized)
-            
-            # රූපයේ Alpha channel (RGBA) එකක් තිබේ නම් එය ඉවත් කර RGB කර ගැනීම
-            if img_array.shape[-1] == 4:
-                img_array = img_array[..., :3]
-            
-            # Batch size එකක් ලෙස දැක්වීමට dimension එකක් එකතු කිරීම (1, 224, 224, 3)
-            img_array = np.expand_dims(img_array, axis=0)
-            
-            # Pixels වල අගයන් -1 සහ 1 අතරට පත් කිරීම (MobileNetV2 Preprocessing)
-            img_preprocessed = tf.keras.applications.mobilenet_v2.preprocess_input(img_array)
-            
-            # 5. Model Prediction (අනාවැකිය ලබා ගැනීම)
-            predictions = model.predict(img_preprocessed)
-            
-            # Logits වලින් සම්භාවිතාවන් (Probabilities) ලබා ගැනීමට Softmax භාවිතය
-            score = tf.nn.softmax(predictions[0]) 
-            
-            # වැඩිම සම්භාවිතාව ඇති Index එක සහ නම ලබා ගැනීම
-            predicted_class_idx = np.argmax(score)
-            predicted_class_name = class_names[predicted_class_idx]
-            
-            # විශ්වාසනීයත්ව ප්‍රතිශතය (Confidence Score)
-            confidence = np.max(score) * 100
-            
-            # 6. Display Results (ප්‍රතිඵල ලස්සනට තිරය මත පෙන්වීම)
-            st.metric(label="Predicted Target Class", value=f"{predicted_class_name}")
-            st.metric(label="Confidence Score", value=f"{confidence:.2f}%")
-            
-            # Progress bar එකක් මගින් visual feedback එකක් දීම
-            st.progress(int(confidence))
+def read_image(upload):
+    if upload.size > LIMIT_MB * 1024**2:
+        raise ValueError("Choose an image smaller than 10 MB.")
+    with Image.open(upload, formats=["JPEG", "PNG"]) as source:
+        if source.width * source.height > MAX_PIXELS:
+            raise ValueError("Choose an image with at most 24 megapixels.")
+        oriented = ImageOps.exif_transpose(source)
+        if "A" in oriented.getbands() or "transparency" in oriented.info:
+            rgba = oriented.convert("RGBA")
+            rgb = Image.new("RGB", rgba.size, "white")
+            rgb.paste(rgba, mask=rgba.getchannel("A"))
+            return rgb
+        return oriented.convert("RGB")
 
-st.markdown("---")
-st.caption("Developed for Artificial Intelligence (Practical) - INTE 31063")
+
+def predict(image, model, lock):
+    # The saved graph already computes x / 127.5 - 1. Feed raw RGB values.
+    resized = image.resize((224, 224), Image.Resampling.BILINEAR)
+    batch = np.asarray(resized, dtype=np.float32)[None, ...]
+    with lock:
+        logits = np.asarray(model.predict(batch, verbose=0)[0], dtype=np.float64)
+    if not np.isfinite(logits).all():
+        raise ValueError("The model returned an invalid score.")
+    # The exported Dense layer is linear. Apply softmax once.
+    weights = np.exp(logits - logits.max())
+    return weights / weights.sum()
+
+
+def main():
+    st.markdown("""
+    <style>
+    .block-container {max-width: 860px; padding-top: 4.5rem; padding-bottom: 2rem;}
+    .overline {color: #108579; font-size: .8rem; letter-spacing: .12em; font-weight: 700;}
+    [data-testid="stProgress"] [role="progressbar"] > div > div {background: #0d9488;}
+    </style>
+    <div class="overline">INTE 31063 &nbsp; / &nbsp; COMPUTER VISION</div>
+    """, unsafe_allow_html=True)
+    st.title("Image classifier")
+    st.write("Upload a photo to compare the two labels learned by this MobileNetV2 model.")
+    upload = st.file_uploader("Choose a JPG or PNG image", type=["jpg", "jpeg", "png"],
+                              max_upload_size=LIMIT_MB)
+    if upload is None:
+        st.caption("Up to 10 MB and 24 megapixels. Grayscale and transparent images are supported.")
+    else:
+        try:
+            image = read_image(upload)
+        except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError, SyntaxError) as err:
+            st.warning(str(err) if type(err) is ValueError else
+                       "This file could not be read. Choose a valid JPG or PNG image.")
+            return
+
+        left, right = st.columns([1, 1], gap="large")
+        with left:
+            st.subheader("Image preview")
+            preview = image.copy()
+            preview.thumbnail((760, 760))
+            st.image(preview, width="stretch")
+            st.caption(f"{image.width:,} × {image.height:,} pixels")
+        with right:
+            st.subheader("Prediction")
+            try:
+                with st.spinner("Classifying image…"):
+                    model, names, lock = load_assets()
+                    scores = predict(image, model, lock)
+            except Exception:
+                logger.exception("Unable to run image classification")
+                st.error("The model could not complete this prediction. Reload the page and try again.")
+                return
+            best = int(np.argmax(scores))
+            st.metric("Predicted class", names[best])
+            st.metric("Confidence", f"{scores[best]:.2%}")
+            for i in np.argsort(-scores):
+                st.progress(float(scores[i]), text=f"{names[i]} · {scores[i]:.2%}")
+    st.divider()
+    st.markdown("**Model labels** &nbsp; `MY_data` &nbsp; `sample_data`")
+    st.caption("These are the two training folder names. Scores compare only these labels and do not measure model accuracy.")
+
+
+if __name__ == "__main__":
+    main()
